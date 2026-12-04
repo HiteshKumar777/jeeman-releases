@@ -1,0 +1,318 @@
+# Build desktop .exe + mobile .apk from private source repos, then publish
+# a GitHub Release on this repo (jeeman-releases).
+#
+# You set the version once in VERSION (committed). Firestore stays manual.
+#
+# Required secrets (repo Settings → Secrets and variables → Actions):
+#   SOURCE_REPO_TOKEN      — fine-grained PAT: Contents Read on Jeeman + Jeeman-mobile
+#   FIREBASE_CLIENT_JSON   — full contents of Jeeman/config/firebase-client.json
+#   GOOGLE_SERVICES_JSON   — full contents of Jeeman-mobile/android/app/google-services.json
+# Optional:
+#   EMAIL_SENDER_CONFIG    — full contents of Jeeman/email-sender-config.json (Forgot Password)
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: 'Release notes shown on the GitHub Release (optional)'
+        required: false
+        type: string
+        default: ''
+      desktop_ref:
+        description: 'Jeeman git ref to build (branch/tag/SHA)'
+        required: false
+        type: string
+        default: 'main'
+      mobile_ref:
+        description: 'Jeeman-mobile git ref to build (branch/tag/SHA)'
+        required: false
+        type: string
+        default: 'main'
+
+concurrency:
+  group: jeeman-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Read VERSION
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      version_code: ${{ steps.ver.outputs.version_code }}
+      tag: ${{ steps.ver.outputs.tag }}
+      exe_name: ${{ steps.ver.outputs.exe_name }}
+      apk_name: ${{ steps.ver.outputs.apk_name }}
+    steps:
+      - name: Checkout jeeman-releases
+        uses: actions/checkout@v4
+
+      - name: Parse VERSION
+        id: ver
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -E -v '^\s*(#|$)' VERSION | head -n1 | tr -d '[:space:]')"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "VERSION must be X.Y.Z, got: '$VERSION'"
+            exit 1
+          fi
+          MAJOR="${VERSION%%.*}"
+          REST="${VERSION#*.}"
+          MINOR="${REST%%.*}"
+          PATCH="${REST#*.}"
+          if (( MINOR > 999 || PATCH > 999 )); then
+            echo "minor/patch must be 0–999 (got $VERSION)"
+            exit 1
+          fi
+          VERSION_CODE=$(( MAJOR * 1000000 + MINOR * 1000 + PATCH ))
+          TAG="v${VERSION}"
+          EXE_NAME="Jeeman-POS-Setup-${VERSION}.exe"
+          APK_NAME="Jeeman-${VERSION}.apk"
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists on $GITHUB_REPOSITORY. Bump VERSION and re-run."
+            exit 1
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "exe_name=$EXE_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "Will release $TAG (android versionCode=$VERSION_CODE)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  build-windows:
+    name: Build Windows .exe
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Require secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ -z "${{ secrets.SOURCE_REPO_TOKEN }}" ]; then echo "Missing secret SOURCE_REPO_TOKEN"; missing=1; fi
+          if [ -z "${{ secrets.FIREBASE_CLIENT_JSON }}" ]; then echo "Missing secret FIREBASE_CLIENT_JSON"; missing=1; fi
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+
+      - name: Checkout Jeeman (private)
+        uses: actions/checkout@v4
+        with:
+          repository: HiteshKumar777/Jeeman
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          ref: ${{ inputs.desktop_ref }}
+          path: Jeeman
+
+      - name: Write firebase-client.json
+        shell: bash
+        working-directory: Jeeman
+        env:
+          FIREBASE_CLIENT_JSON: ${{ secrets.FIREBASE_CLIENT_JSON }}
+        run: |
+          set -euo pipefail
+          mkdir -p config
+          printf '%s\n' "$FIREBASE_CLIENT_JSON" > config/firebase-client.json
+          node -e "JSON.parse(require('fs').readFileSync('config/firebase-client.json','utf8')); console.log('firebase-client.json OK')"
+
+      - name: Write email-sender-config.json (optional)
+        shell: bash
+        working-directory: Jeeman
+        env:
+          EMAIL_SENDER_CONFIG: ${{ secrets.EMAIL_SENDER_CONFIG }}
+        run: |
+          set -euo pipefail
+          if [ -n "${EMAIL_SENDER_CONFIG:-}" ]; then
+            printf '%s\n' "$EMAIL_SENDER_CONFIG" > email-sender-config.json
+            node -e "const c=JSON.parse(require('fs').readFileSync('email-sender-config.json','utf8')); if(!c.senderEmail||!c.senderAppPassword) process.exit(1); console.log('email-sender-config.json OK')"
+          else
+            echo "EMAIL_SENDER_CONFIG not set — Forgot Password will not work in this build"
+          fi
+
+      - name: Apply VERSION to package.json
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          node -e "
+            const fs=require('fs');
+            const p='Jeeman/package.json';
+            const pkg=JSON.parse(fs.readFileSync(p,'utf8'));
+            pkg.version=process.env.VERSION;
+            fs.writeFileSync(p, JSON.stringify(pkg,null,2)+'\n');
+            console.log('package.json version ->', pkg.version);
+          "
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: Jeeman/package-lock.json
+
+      - name: Install dependencies
+        working-directory: Jeeman
+        run: npm ci
+
+      - name: Rebuild native modules for Electron
+        working-directory: Jeeman
+        run: npx electron-builder install-app-deps
+
+      - name: Build Windows installer
+        working-directory: Jeeman
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run build:win
+
+      - name: Verify installer artifact
+        shell: bash
+        env:
+          EXE_NAME: ${{ needs.prepare.outputs.exe_name }}
+        run: |
+          set -euo pipefail
+          test -f "Jeeman/dist/${EXE_NAME}"
+          ls -lh "Jeeman/dist/${EXE_NAME}"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: Jeeman/dist/${{ needs.prepare.outputs.exe_name }}
+          if-no-files-found: error
+          retention-days: 14
+
+  build-android:
+    name: Build Android .apk
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require secrets
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ -z "${{ secrets.SOURCE_REPO_TOKEN }}" ]; then echo "Missing secret SOURCE_REPO_TOKEN"; missing=1; fi
+          if [ -z "${{ secrets.GOOGLE_SERVICES_JSON }}" ]; then echo "Missing secret GOOGLE_SERVICES_JSON"; missing=1; fi
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+
+      - name: Checkout Jeeman-mobile (private)
+        uses: actions/checkout@v4
+        with:
+          repository: HiteshKumar777/Jeeman-mobile
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          ref: ${{ inputs.mobile_ref }}
+          path: Jeeman-mobile
+
+      - name: Write google-services.json
+        working-directory: Jeeman-mobile
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          set -euo pipefail
+          mkdir -p android/app
+          printf '%s\n' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+          python3 -c "import json; json.load(open('android/app/google-services.json')); print('google-services.json OK')"
+
+      - name: Apply VERSION to pubspec.yaml
+        working-directory: Jeeman-mobile
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          # Match whole version: line only
+          sed -i -E "s/^version:[[:space:]].+$/version: ${VERSION}+${VERSION_CODE}/" pubspec.yaml
+          grep -E '^version:' pubspec.yaml
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+
+      - name: Flutter pub get
+        working-directory: Jeeman-mobile
+        run: flutter pub get
+
+      - name: Build release APK
+        working-directory: Jeeman-mobile
+        run: flutter build apk --release
+
+      - name: Rename APK
+        env:
+          APK_NAME: ${{ needs.prepare.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          SRC="Jeeman-mobile/build/app/outputs/flutter-apk/app-release.apk"
+          test -f "$SRC"
+          mkdir -p out
+          cp "$SRC" "out/${APK_NAME}"
+          ls -lh "out/${APK_NAME}"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: out/${{ needs.prepare.outputs.apk_name }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Create GitHub Release
+    needs: [prepare, build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows installer
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: artifacts
+
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: artifacts
+
+      - name: List artifacts
+        run: ls -lh artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Jeeman ${{ needs.prepare.outputs.version }}
+          body: |
+            ${{ inputs.notes }}
+
+            ## Assets
+            - `${{ needs.prepare.outputs.exe_name }}` (desktop POS)
+            - `${{ needs.prepare.outputs.apk_name }}` (Android)
+
+            ## Firestore (manual)
+            After this release is published, update `appConfig/releases` in **jeeman-cloud**:
+
+            - `desktop.version` = `${{ needs.prepare.outputs.version }}`
+            - `desktop.url` = `https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/${{ needs.prepare.outputs.exe_name }}`
+            - `android.version` = `${{ needs.prepare.outputs.version }}`
+            - `android.url` = `https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/${{ needs.prepare.outputs.apk_name }}`
+          files: |
+            artifacts/${{ needs.prepare.outputs.exe_name }}
+            artifacts/${{ needs.prepare.outputs.apk_name }}
+          fail_on_unmatched_files: true
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
